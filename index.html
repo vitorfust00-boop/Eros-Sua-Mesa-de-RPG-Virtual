@@ -4,13 +4,18 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Eros - RPG Virtual Tabletop</title>
+    <link rel="icon" href="favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <link rel="manifest" href="site.webmanifest">
+    <meta name="theme-color" content="#0b0c10">
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.css" rel="stylesheet">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-    <script src="https://unpkg.com/@panzoom/panzoom/dist/panzoom.min.js"></script>
-    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
-    <script src="vtt-engine.js"></script>
+    <script src="https://unpkg.com/@panzoom/panzoom@4.6.2/dist/panzoom.min.js"></script>
+    <script src="https://unpkg.com/mqtt@5.18.1/dist/mqtt.min.js"></script>
+    <script src="vtt-engine.js?v=3"></script>
     <style>
 :root {
     --bg-color: #0b0c10;
@@ -492,6 +497,34 @@ ul#players-list li .dm-badge {
     .panel {
         margin-bottom: 10px;
     }
+    .top-bar { flex-wrap: wrap; gap: 10px; }
+    .image-container { height: 60vh; flex: none; }
+    .image-panel { order: -1; }
+    .modal { padding: 8px; }
+    .dm-notes-layout { flex-direction: column; height: auto; }
+    .dm-textarea { flex: none; height: 200px; }
+    .sheets-layout, .images-layout { grid-template-columns: 1fr; }
+}
+
+/* Barra de ferramentas e mapa expandido */
+#vtt-toolbar .btn.active { background: var(--text-glow); box-shadow: 0 0 10px var(--text-glow); }
+#btn-open-public, #btn-fullscreen-public { color: white; }
+#public-image-display-wrapper.expanded {
+    position: fixed !important;
+    inset: 0;
+    height: auto;
+    z-index: 90;
+    border-radius: 0;
+    background: #000;
+}
+#connection-banner {
+    background: var(--dm-color);
+    color: #000;
+    font-weight: 600;
+    text-align: center;
+    padding: 10px;
+    border-radius: 8px;
+    margin-bottom: 15px;
 }
 
 /* Toasts / Notificações */
@@ -540,7 +573,7 @@ ul#players-list li .dm-badge {
             
             <div class="input-group">
                 <label for="nickname">Apelido (Obrigatório)</label>
-                <input type="text" id="nickname" placeholder="Seu nome de herói...">
+                <input type="text" id="nickname" maxlength="24" placeholder="Seu nome de herói...">
             </div>
 
             <div class="input-group">
@@ -558,6 +591,7 @@ ul#players-list li .dm-badge {
 
     <!-- Room Screen -->
     <div id="room-screen" class="screen">
+        <div id="connection-banner" class="hidden"></div>
         <div class="top-bar">
             <div class="room-info">
                 <span class="label">Sala:</span>
@@ -618,7 +652,7 @@ ul#players-list li .dm-badge {
                         <button id="btn-next-page" class="btn small">▶</button>
                     </div>
                     <button id="btn-open-public" class="btn small hidden" style="position: absolute; top: 10px; right: 10px; z-index: 10; background: rgba(0,0,0,0.7); font-size: 0.7rem;">↗️ Abrir Aba</button>
-                    <button id="btn-fullscreen-public" class="btn small hidden" style="position: absolute; top: 10px; right: 110px; z-index: 10; background: rgba(0,0,0,0.7); font-size: 0.7rem;">⛶ Expandir</button>
+                    <button id="btn-fullscreen-public" class="btn small hidden" style="position: absolute; top: 10px; right: 135px; z-index: 10; background: rgba(0,0,0,0.7); font-size: 0.7rem;">⛶ Expandir</button>
                     <div id="public-image-display" style="width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; position:relative;">
                         <p class="placeholder-text" id="no-image-text">Nenhuma imagem compartilhada pelo mestre.</p>
                         <canvas id="vtt-canvas" style="width:100%; height:100%; position:absolute; top:0; left:0; cursor: crosshair;" class="hidden"></canvas>
@@ -780,29 +814,41 @@ ul#players-list li .dm-badge {
     <script>
 document.addEventListener('DOMContentLoaded', () => {
     // --- PDF.js e Panzoom ---
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     let currentPdfDoc = null;
     let currentPdfPage = 1;
+    let pdfRenderTask = null;
     let publicPanzoom = null;
 
     // --- Estado Local ---
     let currentUser = { nickname: '', isDM: false };
-    
+
     // --- Estado da Sala ---
-    let roomState = { code: '', players: [], logs: [], publicImage: '', publicImageType: 'img', lastRoll: null, tokens: [], walls: [] };
+    // O mapa (pesado) trafega separado do resto, para não ser reenviado a cada dado rolado.
+    const emptyRoom = () => ({ code: '', players: [], logs: [], mapId: null, lastRoll: null, tokens: [], walls: [] });
+    let roomState = emptyRoom();
+    let publicMap = null;    // { id, url, type }
+    let loadedMapId = null;  // mapa que já está na tela
     let vttEngine = null;
 
     // --- Funções de Paginação PDF ---
     window.renderPdfPage = function(pageNum) {
         if(!currentPdfDoc) return;
-        currentPdfDoc.getPage(pageNum).then(function(page) {
+        const doc = currentPdfDoc;
+        document.getElementById('page-num').textContent = pageNum;
+        doc.getPage(pageNum).then(function(page) {
+            // Ignora páginas antigas se a pessoa clicou rápido ou trocou de PDF
+            if (doc !== currentPdfDoc || pageNum !== currentPdfPage) return;
+            if (pdfRenderTask) pdfRenderTask.cancel();
             const viewport = page.getViewport({scale: 2.0});
-            const canvas = document.getElementById('pdf-canvas');
-            const context = canvas.getContext('2d');
+            // Um canvas novo por página evita conflito entre renderizações
+            const old = document.getElementById('pdf-canvas');
+            const canvas = old.cloneNode(false);
             canvas.height = viewport.height;
             canvas.width = viewport.width;
-            page.render({ canvasContext: context, viewport: viewport });
-            document.getElementById('page-num').textContent = pageNum;
+            old.replaceWith(canvas);
+            pdfRenderTask = page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport });
+            pdfRenderTask.promise.catch(() => {}); // cancelamento é esperado
         });
     };
 
@@ -821,9 +867,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Variáveis de Conexão MQTT ---
     let mqttClient = null;
     let isHost = false;
-    let myClientId = 'client_' + Math.random().toString(16).substr(2, 8);
+    let myClientId = '';
     let topicState = '';
     let topicActions = '';
+    let topicMap = '';
+    let connectTimer = null;
+
+    const randomId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
     // --- Elementos DOM ---
     const screens = { login: document.getElementById('login-screen'), room: document.getElementById('room-screen') };
@@ -859,61 +909,83 @@ document.addEventListener('DOMContentLoaded', () => {
         return code;
     }
 
-    function showToast(htmlContent) {
+    function showToast(content) {
         const container = document.getElementById('toast-container');
         if (!container) return;
         const toast = document.createElement('div');
         toast.className = 'toast';
-        toast.innerHTML = htmlContent;
+        toast.append(content); // texto ou elemento, nunca HTML vindo da rede
         container.appendChild(toast);
-        setTimeout(() => {
-            if (toast.parentNode) toast.remove();
-        }, 4500);
+        setTimeout(() => toast.remove(), 4500);
+    }
+
+    function showBanner(text) {
+        const banner = document.getElementById('connection-banner');
+        banner.textContent = text || '';
+        banner.classList.toggle('hidden', !text);
+    }
+
+    function make(tag, text) {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        return el;
+    }
+
+    // Monta uma linha do registro sem usar innerHTML (um apelido com código HTML vira só texto)
+    function buildLog(log) {
+        const box = document.createElement('div');
+        if (log.type === 'roll') {
+            const result = make('strong', log.result);
+            result.style.cssText = 'font-size: 1.2em; color: var(--accent);';
+            box.append(make('strong', log.name), ` rolou 1d${log.sides}`, document.createElement('br'), 'Resultado: ', result);
+        } else {
+            box.append(make('em', log.text));
+        }
+        return box;
+    }
+
+    // Só aceita links web, imagens comuns e PDFs
+    function isSafeMediaUrl(url) {
+        return typeof url === 'string' &&
+            (/^https?:\/\//i.test(url) || /^data:(image\/(png|jpeg|webp|gif)|application\/pdf);base64,/i.test(url));
     }
 
     // --- Renderização da Sala ---
     function renderRoom() {
         displayRoomCode.textContent = roomState.code;
-        displayUserInfo.innerHTML = `Logado como: <strong>${currentUser.nickname}</strong>`;
+        displayUserInfo.replaceChildren('Logado como: ', make('strong', currentUser.nickname));
+
+        const me = roomState.players.find(p => p.id === myClientId);
+        currentUser.isDM = !!(me && me.isDM);
 
         playersList.innerHTML = '';
         roomState.players.forEach(player => {
             const li = document.createElement('li');
-            li.textContent = player.name;
+            li.textContent = player.name + (player.offline ? ' (desconectado)' : '');
+            if (player.offline) li.style.opacity = '0.5';
             if (player.isDM) {
-                const badge = document.createElement('span');
+                const badge = make('span', 'MESTRE');
                 badge.className = 'dm-badge';
-                badge.textContent = 'MESTRE';
                 li.appendChild(badge);
-                if(player.name === currentUser.nickname) {
-                    currentUser.isDM = true;
-                    btnBecomeDM.classList.add('hidden');
-                    btnDMScreen.classList.remove('hidden');
-                }
             }
             playersList.appendChild(li);
         });
 
-        const hasDM = roomState.players.some(p => p.isDM);
-        if (hasDM && !currentUser.isDM) btnBecomeDM.classList.add('hidden');
-        else if (!hasDM) btnBecomeDM.classList.remove('hidden');
+        // Se o Mestre caiu, outra pessoa pode assumir
+        const hasDM = roomState.players.some(p => p.isDM && !p.offline);
+        btnBecomeDM.classList.toggle('hidden', hasDM);
+        btnDMScreen.classList.toggle('hidden', !currentUser.isDM);
+        if (!currentUser.isDM) dmModal.classList.add('hidden');
 
-        publicDiceLog.innerHTML = '';
-        if(dmPublicDiceLog) dmPublicDiceLog.innerHTML = '';
-        roomState.logs.forEach(logText => {
-            const entry = document.createElement('div');
-            entry.className = 'log-entry';
-            entry.innerHTML = logText;
-            publicDiceLog.appendChild(entry);
-            if(dmPublicDiceLog) {
-                const dmEntry = document.createElement('div');
-                dmEntry.className = 'log-entry';
-                dmEntry.innerHTML = logText;
-                dmPublicDiceLog.appendChild(dmEntry);
-            }
+        [publicDiceLog, dmPublicDiceLog].forEach(box => {
+            if (!box) return;
+            box.replaceChildren(...roomState.logs.map(log => {
+                const entry = buildLog(log);
+                entry.className = 'log-entry';
+                return entry;
+            }));
+            box.scrollTop = box.scrollHeight;
         });
-        publicDiceLog.scrollTop = publicDiceLog.scrollHeight;
-        if(dmPublicDiceLog) dmPublicDiceLog.scrollTop = dmPublicDiceLog.scrollHeight;
 
         // --- Renderização do VTT Engine (Mapa, Tokens, Paredes e Fog of War) ---
         const noImageText = document.getElementById('no-image-text');
@@ -923,241 +995,401 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (!vttEngine) {
             vttEngine = new VTTEngine('vtt-canvas');
-            vttEngine.onStateChange = (newState) => {
-                roomState.tokens = newState.tokens;
-                roomState.walls = newState.walls;
-                if(isHost) publishState();
-                else sendAction({ type: 'UPDATE_TOKENS', tokens: newState.tokens });
-            };
-            
+            vttEngine.onTokenMoved = (id, x, y) => sendAction({ type: 'MOVE_TOKEN', id, x, y });
+            vttEngine.onWallsChange = (walls) => sendAction({ type: 'UPDATE_WALLS', walls });
+            vttEngine.onMessage = (text) => showToast(text);
+
             // Setup Toolbar
             const tools = ['pan', 'wall', 'erase', 'magic'];
             tools.forEach(t => {
                 const btn = document.getElementById(`vtt-tool-${t}`);
-                if(btn) btn.onclick = (e) => {
+                if(btn) btn.onclick = () => {
                     vttEngine.toolMode = t === 'pan' ? 'pan' : (t === 'wall' ? 'draw_wall' : (t === 'erase' ? 'erase_wall' : 'magic_wand'));
                     document.querySelectorAll('#vtt-toolbar .btn').forEach(b => b.classList.remove('active'));
-                    e.target.classList.add('active');
+                    btn.classList.add('active');
                 };
             });
         }
 
         vttEngine.isDM = currentUser.isDM;
-        const toolbar = document.getElementById('vtt-toolbar');
-        if(toolbar) toolbar.classList.toggle('hidden', !currentUser.isDM);
 
-        if (roomState.publicImage) {
-            noImageText.classList.add('hidden');
-            if(btnOpenPublic) btnOpenPublic.classList.remove('hidden');
-            if(btnFullscreenPublic) btnFullscreenPublic.classList.remove('hidden');
-            
-            if (roomState.publicImageType === 'pdf') {
-                vttCanvas.classList.add('hidden');
-                panzoomWrapper.classList.remove('hidden');
-                pdfControls.classList.remove('hidden');
-                
-                if (!publicPanzoom) {
-                    publicPanzoom = Panzoom(panzoomWrapper, { maxScale: 10, minScale: 0.5, contain: 'outside' });
-                    document.getElementById('public-image-display-wrapper').addEventListener('wheel', publicPanzoom.zoomWithWheel);
-                }
+        // O mapa chega em mensagem separada; só mostra quando for o mapa atual da sala
+        const map = publicMap && publicMap.id === roomState.mapId && publicMap.url ? publicMap : null;
+        const isPdf = !!map && map.type === 'pdf';
+        const isImage = !!map && !isPdf;
 
-                if (window.currentLoadedPublic !== roomState.publicImage) {
-                    window.currentLoadedPublic = roomState.publicImage;
-                    publicPanzoom.reset();
-                    const mainImage = document.getElementById('main-image');
-                    const pdfCanvasEl = document.getElementById('pdf-canvas');
-                    mainImage.classList.add('hidden');
-                    pdfCanvasEl.classList.remove('hidden');
-                    
-                    pdfjsLib.getDocument(roomState.publicImage).promise.then(function(pdf) {
-                        currentPdfDoc = pdf;
-                        currentPdfPage = 1;
-                        document.getElementById('page-count').textContent = pdf.numPages;
-                        window.renderPdfPage(currentPdfPage);
-                    });
-                }
-            } else {
-                // Modo VTT Engine
-                vttCanvas.classList.remove('hidden');
-                panzoomWrapper.classList.add('hidden');
-                pdfControls.classList.add('hidden');
-                
-                if (window.currentLoadedPublic !== roomState.publicImage) {
-                    window.currentLoadedPublic = roomState.publicImage;
-                    vttEngine.setMap(roomState.publicImage);
-                }
-                // Sincronizar Tokens e Paredes com a Engine
-                vttEngine.setTokens(roomState.tokens || []);
-                vttEngine.setWalls(roomState.walls || []);
-            }
-        } else {
-            noImageText.classList.remove('hidden');
-            vttCanvas.classList.add('hidden');
-            panzoomWrapper.classList.add('hidden');
-            pdfControls.classList.add('hidden');
-            if(btnOpenPublic) btnOpenPublic.classList.add('hidden');
-            if(btnFullscreenPublic) btnFullscreenPublic.classList.add('hidden');
-            window.currentLoadedPublic = null;
+        noImageText.classList.toggle('hidden', !!map);
+        vttCanvas.classList.toggle('hidden', !isImage);
+        panzoomWrapper.classList.toggle('hidden', !isPdf);
+        pdfControls.classList.toggle('hidden', !isPdf);
+        btnOpenPublic.classList.toggle('hidden', !map);
+        btnFullscreenPublic.classList.toggle('hidden', !map);
+        document.getElementById('vtt-toolbar').classList.toggle('hidden', !currentUser.isDM || !isImage);
+
+        const newId = map ? map.id : null;
+        if (loadedMapId !== newId) {
+            loadedMapId = newId;
+            currentPdfDoc = null;
+            vttEngine.setMap(isImage ? map.url : null);
+            if (!map) setExpanded(false);
+            if (isPdf) loadPdf(map);
         }
+        vttEngine.setWalls(roomState.walls || []);
+        vttEngine.setTokens(roomState.tokens || []);
     }
+
+    function loadPdf(map) {
+        const wrapper = document.getElementById('panzoom-wrapper');
+        if (!publicPanzoom && window.Panzoom) {
+            publicPanzoom = Panzoom(wrapper, { maxScale: 10, minScale: 0.5 });
+            wrapper.parentElement.addEventListener('wheel', (e) => {
+                if (!wrapper.classList.contains('hidden')) publicPanzoom.zoomWithWheel(e);
+            }, { passive: false });
+        }
+        if (publicPanzoom) publicPanzoom.reset({ animate: false });
+        document.getElementById('main-image').classList.add('hidden');
+        document.getElementById('pdf-canvas').classList.remove('hidden');
+        document.getElementById('page-num').textContent = '1';
+        document.getElementById('page-count').textContent = '…';
+
+        const fail = () => {
+            if (loadedMapId === map.id) showToast('Não foi possível abrir o PDF. O site pode bloquear o acesso; tente enviar o arquivo.');
+        };
+        if (!window.pdfjsLib) return fail();
+        pdfjsLib.getDocument(map.url).promise.then((pdf) => {
+            if (loadedMapId !== map.id) return; // trocaram de mapa enquanto carregava
+            currentPdfDoc = pdf;
+            currentPdfPage = 1;
+            document.getElementById('page-count').textContent = pdf.numPages;
+            window.renderPdfPage(1);
+        }).catch(fail);
+    }
+
+    // --- Abrir em outra aba / Expandir ---
+    const mapWrapper = document.getElementById('public-image-display-wrapper');
+
+    function setExpanded(on) {
+        mapWrapper.classList.toggle('expanded', on);
+        // O desfoque do painel prenderia o mapa dentro dele
+        mapWrapper.closest('.panel').style.backdropFilter = on ? 'none' : '';
+        btnFullscreenPublic.textContent = on ? '✕ Fechar' : '⛶ Expandir';
+    }
+    btnFullscreenPublic.addEventListener('click', () => setExpanded(!mapWrapper.classList.contains('expanded')));
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') setExpanded(false); });
+
+    btnOpenPublic.addEventListener('click', () => {
+        if (!publicMap || !isSafeMediaUrl(publicMap.url)) return;
+        if (!publicMap.url.startsWith('data:')) {
+            window.open(publicMap.url, '_blank', 'noopener');
+            return;
+        }
+        // Navegadores bloqueiam abrir "data:" direto; converte para um arquivo temporário
+        const [head, body] = publicMap.url.split(',');
+        const bytes = Uint8Array.from(atob(body), c => c.charCodeAt(0));
+        const blobUrl = URL.createObjectURL(new Blob([bytes], { type: head.slice(5).split(';')[0] }));
+        window.open(blobUrl, '_blank', 'noopener');
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    });
 
     // ==========================================
     // LÓGICA DE REDE: MQTT (MUITO MAIS COMPATÍVEL)
     // ==========================================
+    const MAX_LOGS = 60;
+    const DICE = [4, 6, 8, 10, 12, 20, 100];
+
     function connectMQTT(code, isCreating) {
-        // Conecta a um broker público que usa WebSockets seguros (wss)
-        mqttClient = mqtt.connect('wss://broker.hivemq.com:8884/mqtt');
-        
+        disconnect();
+        if (!window.mqtt) {
+            failLogin('Não foi possível carregar o app por completo. Verifique a internet e recarregue a página.');
+            return;
+        }
+
+        isHost = isCreating;
+        myClientId = randomId();
         topicState = `eros_rpg_app/${code}/state`;
         topicActions = `eros_rpg_app/${code}/actions`;
+        topicMap = `eros_rpg_app/${code}/map`;
 
-        mqttClient.on('connect', () => {
-            if (isCreating) {
-                // Configuração do HOST
-                isHost = true;
-                roomState.code = code;
-                roomState.players = [{ name: currentUser.nickname, isDM: false }];
-                roomState.logs = [`<em>Sala criada por ${currentUser.nickname}</em>`];
-                
-                mqttClient.subscribe(topicActions); // Ouve as ações dos clientes
-                publishState(); // Publica o estado inicial retido na rede
-                
-                btnCreateRoom.textContent = "Criar Sala";
-                btnCreateRoom.disabled = false;
-                switchScreen('room');
-                renderRoom();
+        if (isHost) {
+            roomState.code = code;
+            roomState.players = [{ id: myClientId, name: currentUser.nickname, isDM: false }];
+            addLog(`Sala criada por ${currentUser.nickname}`);
+        }
+
+        // Conecta a um broker público que usa WebSockets seguros (wss).
+        // O "will" é o aviso que o próprio broker envia se a nossa conexão cair.
+        const client = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', {
+            clientId: 'eros_' + myClientId,
+            keepalive: 20,
+            will: isHost
+                ? { topic: topicState, payload: JSON.stringify({ hostOffline: true }), qos: 0, retain: false }
+                : { topic: topicActions, payload: JSON.stringify({ type: 'OFFLINE', clientId: myClientId }), qos: 0, retain: false }
+        });
+        mqttClient = client;
+
+        connectTimer = setTimeout(() => {
+            if (client !== mqttClient) return;
+            failLogin(isCreating || !client.connected
+                ? 'Erro na rede. Verifique a internet e tente novamente.'
+                : 'Sala não encontrada. Confira o código e se quem criou a sala está com o Eros aberto.');
+        }, 10000);
+
+        // Roda na primeira conexão e em cada reconexão, sem apagar o que já existe na sala
+        client.on('connect', () => {
+            if (client !== mqttClient) return;
+            showBanner('');
+            if (isHost) {
+                client.subscribe(topicActions);
+                publishMap();
+                publishState();
+                enterRoom();
             } else {
-                // Configuração do CLIENT (Juntar-se)
-                isHost = false;
-                mqttClient.subscribe(topicState); // Ouve as atualizações de estado do host
-                
-                // Avisa o host que queremos entrar
-                sendAction({ type: 'JOIN', nickname: currentUser.nickname });
+                client.subscribe([topicState, topicMap], () => {
+                    sendAction({ type: 'JOIN' });
+                });
             }
         });
 
-        mqttClient.on('message', (topic, message) => {
-            const data = JSON.parse(message.toString());
-            
-            if (isHost && topic === topicActions) {
-                handleClientAction(data);
-            } 
-            else if (!isHost && topic === topicState) {
-                // Recebendo atualização de estado do Host
-                const prevRollId = roomState.lastRoll ? roomState.lastRoll.id : null;
-                roomState = data;
-                
-                if (roomState.lastRoll && roomState.lastRoll.id !== prevRollId) {
-                    showToast(roomState.lastRoll.msg);
-                }
-                
-                // Tratando erros retornados pelo host no estado para este usuário
-                if(roomState.errorFor === currentUser.nickname) {
-                    loginError.textContent = roomState.errorMessage;
-                    loginError.classList.remove('hidden');
-                    btnJoinRoom.textContent = "Juntar-se à Sala";
-                    btnJoinRoom.disabled = false;
-                    mqttClient.end();
-                    return;
-                }
+        client.on('message', (topic, message) => {
+            if (client !== mqttClient || message.length === 0) return;
+            let data;
+            try { data = JSON.parse(message.toString()); } catch (e) { return; }
+            if (!data || typeof data !== 'object') return;
 
-                if (screens.login.classList.contains('active')) {
-                    switchScreen('room');
-                }
-                renderRoom();
+            if (isHost) {
+                if (topic === topicActions) handleClientAction(data);
+            } else if (topic === topicMap) {
+                if (!isSafeMediaUrl(data.url)) return;
+                publicMap = data;
+                if (isInRoom()) renderRoom();
+            } else if (topic === topicState) {
+                handleHostMessage(data);
             }
         });
 
-        mqttClient.on('error', (error) => {
-            loginError.textContent = "Erro na rede. Verifique a internet e tente novamente.";
-            loginError.classList.remove('hidden');
-            btnJoinRoom.textContent = "Juntar-se à Sala";
-            btnJoinRoom.disabled = false;
-            btnCreateRoom.textContent = "Criar Sala";
-            btnCreateRoom.disabled = false;
+        client.on('close', () => {
+            if (client === mqttClient && isInRoom()) showBanner('Sem conexão. Tentando reconectar...');
         });
+        client.on('error', () => {}); // o mqtt.js tenta de novo sozinho; o limite de tempo avisa a pessoa
+    }
+
+    function handleHostMessage(data) {
+        if (data.rejected) {
+            if (data.rejected === myClientId) {
+                const message = 'Este apelido já está em uso nesta sala.';
+                if (isInRoom()) exitRoom();
+                failLogin(message);
+            }
+            return;
+        }
+        if (data.closed) {
+            if (isInRoom()) {
+                exitRoom();
+                showLoginError('A sala foi encerrada por quem a criou.');
+            }
+            return;
+        }
+        if (data.hostOffline) {
+            if (isInRoom()) showBanner('Quem criou a sala está sem conexão. Aguardando voltar...');
+            return;
+        }
+        if (!Array.isArray(data.players) || !Array.isArray(data.logs)) return;
+        // Só entra quando o anfitrião confirmar (evita cair em sala abandonada)
+        if (!data.players.some(p => p.id === myClientId)) return;
+
+        const firstTime = !isInRoom();
+        const prevRollId = roomState.lastRoll ? roomState.lastRoll.id : null;
+        roomState = data;
+        showBanner('');
+        if (firstTime) enterRoom();
+        else {
+            if (data.lastRoll && data.lastRoll.id !== prevRollId) showToast(buildLog(data.lastRoll));
+            renderRoom();
+        }
+    }
+
+    function isInRoom() {
+        return screens.room.classList.contains('active');
+    }
+
+    function resetLoginButtons() {
+        clearTimeout(connectTimer);
+        btnJoinRoom.textContent = "Juntar-se à Sala";
+        btnCreateRoom.textContent = "Criar Sala";
+        btnJoinRoom.disabled = btnCreateRoom.disabled = false;
+    }
+
+    function showLoginError(message) {
+        loginError.textContent = message;
+        loginError.classList.remove('hidden');
+    }
+
+    function disconnect() {
+        clearTimeout(connectTimer);
+        const client = mqttClient;
+        mqttClient = null;
+        if (client) client.end();
+    }
+
+    function failLogin(message) {
+        disconnect();
+        isHost = false;
+        roomState = emptyRoom();
+        publicMap = null;
+        resetLoginButtons();
+        showLoginError(message);
+    }
+
+    function enterRoom() {
+        resetLoginButtons();
+        switchScreen('room');
+        renderRoom();
+    }
+
+    // Volta ao login e limpa tudo da sala anterior
+    function exitRoom() {
+        disconnect();
+        isHost = false;
+        currentUser.isDM = false;
+        roomState = emptyRoom();
+        publicMap = null;
+        setExpanded(false);
+        showBanner('');
+        renderRoom();
+        resetLoginButtons();
+        switchScreen('login');
+    }
+
+    function addLog(text) {
+        pushLog({ type: 'info', text });
+    }
+
+    function pushLog(log) {
+        roomState.logs.push(log);
+        roomState.logs = roomState.logs.slice(-MAX_LOGS);
     }
 
     function publishState() {
-        if (!isHost) return;
+        if (!isHost || !mqttClient) return;
         // Envia o estado para todos com retain=true (para que quem acabe de se conectar receba o último estado)
-        mqttClient.publish(topicState, JSON.stringify(roomState), { retain: true });
-        renderRoom(); // Atualiza a tela do host
+        if (mqttClient.connected) mqttClient.publish(topicState, JSON.stringify(roomState), { retain: true });
+        if (isInRoom()) renderRoom(); // Atualiza a tela do host
+    }
+
+    function publishMap() {
+        if (!isHost || !mqttClient || !mqttClient.connected) return;
+        mqttClient.publish(topicMap, publicMap ? JSON.stringify(publicMap) : '', { retain: true });
     }
 
     function handleClientAction(data) {
         if (!isHost) return;
 
         if (data.type === 'JOIN') {
-            const nameExists = roomState.players.some(p => p.name.toLowerCase() === data.nickname.toLowerCase());
-            if (nameExists) {
-                // Envia um erro específico no state para o usuário ser expulso
-                roomState.errorFor = data.nickname;
-                roomState.errorMessage = 'Este apelido já está em uso nesta sala.';
+            const nickname = String(data.nickname || '').trim().slice(0, 24);
+            if (!nickname || typeof data.clientId !== 'string') return;
+
+            const known = roomState.players.find(p => p.id === data.clientId);
+            if (known) { // voltou depois de uma queda
+                known.offline = false;
                 publishState();
-                
-                // Limpa o erro logo depois
-                setTimeout(() => {
-                    roomState.errorFor = null;
-                    publishState();
-                }, 1000);
                 return;
             }
-            
-            roomState.players.push({ name: data.nickname, isDM: false });
-            roomState.logs.push(`<em>${data.nickname} entrou na sala!</em>`);
+
+            const sameName = roomState.players.find(p => p.name.toLowerCase() === nickname.toLowerCase());
+            if (sameName && !sameName.offline) {
+                // Avisa só quem tentou entrar; quem já usa o apelido continua na sala
+                mqttClient.publish(topicState, JSON.stringify({ rejected: data.clientId }));
+                return;
+            }
+            if (sameName) { // recarregou a página: retoma o próprio lugar
+                sameName.id = data.clientId;
+                sameName.offline = false;
+                addLog(`${nickname} voltou para a sala!`);
+            } else {
+                roomState.players.push({ id: data.clientId, name: nickname, isDM: false });
+                addLog(`${nickname} entrou na sala!`);
+            }
             publishState();
+            return;
         }
 
-        if (data.type === 'UPDATE_TOKENS') {
-            roomState.tokens = data.tokens;
+        // Daqui em diante, só quem está na sala
+        const player = roomState.players.find(p => p.id === data.clientId);
+        if (!player) return;
+
+        if (data.type === 'OFFLINE') {
+            player.offline = true;
             publishState();
         }
 
         if (data.type === 'LEAVE') {
-            roomState.players = roomState.players.filter(p => p.name !== data.nickname);
-            roomState.logs.push(`<em>${data.nickname} saiu da sala.</em>`);
+            roomState.players = roomState.players.filter(p => p !== player);
+            addLog(`${player.name} saiu da sala.`);
             publishState();
         }
 
-        if (data.type === 'ROLL_DICE') {
+        if (data.type === 'ROLL_DICE' && DICE.includes(data.sides)) {
             const result = Math.floor(Math.random() * data.sides) + 1;
-            const logMsg = `<strong>${data.nickname}</strong> rolou 1d${data.sides} <br> Resultado: <strong style="font-size: 1.2em; color: var(--accent);">${result}</strong>`;
-            roomState.logs.push(logMsg);
-            roomState.lastRoll = { msg: logMsg, id: Date.now() };
-            showToast(logMsg);
+            const roll = { type: 'roll', id: randomId(), name: player.name, sides: data.sides, result };
+            pushLog(roll);
+            roomState.lastRoll = roll;
+            showToast(buildLog(roll));
             publishState();
         }
 
-        if (data.type === 'BECOME_DM') {
-            const hasDM = roomState.players.some(p => p.isDM);
-            if (!hasDM) {
-                const p = roomState.players.find(p => p.name === data.nickname);
-                if (p) p.isDM = true;
-                roomState.logs.push(`<em>${data.nickname} assumiu o Escudo do Mestre!</em>`);
-                publishState();
+        if (data.type === 'BECOME_DM' && !roomState.players.some(p => p.isDM && !p.offline)) {
+            roomState.players.forEach(p => { p.isDM = p === player; });
+            addLog(`${player.name} assumiu o Escudo do Mestre!`);
+            publishState();
+        }
+
+        if (data.type === 'MOVE_TOKEN') {
+            const token = roomState.tokens.find(t => t.id === data.id);
+            if (token && Number.isFinite(data.x) && Number.isFinite(data.y) && (player.isDM || !token.isLocked)) {
+                token.x = data.x;
+                token.y = data.y;
             }
+            publishState(); // se foi recusado, devolve o token ao lugar
+        }
+
+        // --- Ações exclusivas do Mestre ---
+        if (!player.isDM) return;
+
+        if (data.type === 'ADD_TOKEN' && data.token && isSafeMediaUrl(data.token.src)) {
+            roomState.tokens.push(data.token);
+            publishState();
+        }
+
+        if (data.type === 'CLEAR_TOKENS') {
+            roomState.tokens = [];
+            publishState();
+        }
+
+        if (data.type === 'UPDATE_WALLS' && Array.isArray(data.walls)) {
+            roomState.walls = data.walls;
+            publishState();
         }
 
         if (data.type === 'UPDATE_IMAGE') {
-            const p = roomState.players.find(p => p.name === data.nickname);
-            if (p && p.isDM) {
-                roomState.publicImage = data.url;
-                roomState.publicImageType = data.imgType || 'img';
-                if(data.url) roomState.logs.push(`<em>O Mestre alterou a imagem/cenário.</em>`);
-                publishState();
-            }
+            if (data.url && !isSafeMediaUrl(data.url)) return;
+            publicMap = data.url ? { id: randomId(), url: data.url, type: data.imgType === 'pdf' ? 'pdf' : 'img' } : null;
+            roomState.mapId = publicMap ? publicMap.id : null;
+            roomState.walls = []; // as paredes pertenciam ao mapa anterior
+            addLog(publicMap ? 'O Mestre alterou a imagem/cenário.' : 'O Mestre removeu a imagem/cenário.');
+            publishMap();
+            publishState();
         }
     }
 
     function sendAction(actionObj) {
         actionObj.nickname = currentUser.nickname;
+        actionObj.clientId = myClientId;
         if (isHost) {
             handleClientAction(actionObj);
+        } else if (mqttClient && mqttClient.connected) {
+            mqttClient.publish(topicActions, JSON.stringify(actionObj));
         } else {
-            if (mqttClient && mqttClient.connected) {
-                mqttClient.publish(topicActions, JSON.stringify(actionObj));
-            }
+            showToast('Sem conexão. Espere reconectar e tente de novo.');
         }
     }
 
@@ -1173,10 +1405,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
         loginError.classList.add('hidden');
         currentUser.nickname = nickname;
+        roomState = emptyRoom();
+        publicMap = null;
 
         if (isCreating) {
             btnCreateRoom.textContent = "Criando...";
-            btnCreateRoom.disabled = true;
+            btnCreateRoom.disabled = btnJoinRoom.disabled = true;
             connectMQTT(generateRoomCode(), true);
         } else {
             if (!code) {
@@ -1184,7 +1418,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 loginError.classList.remove('hidden'); return;
             }
             btnJoinRoom.textContent = "Conectando...";
-            btnJoinRoom.disabled = true;
+            btnCreateRoom.disabled = btnJoinRoom.disabled = true;
             connectMQTT(code, false);
         }
     }
@@ -1192,37 +1426,34 @@ document.addEventListener('DOMContentLoaded', () => {
     btnCreateRoom.addEventListener('click', () => handleLogin(true));
     btnJoinRoom.addEventListener('click', () => handleLogin(false));
 
+    // Avisa os outros antes de sair
+    function announceExit() {
+        if (!mqttClient || !mqttClient.connected) return;
+        if (isHost) {
+            mqttClient.publish(topicState, JSON.stringify({ closed: true }));
+            mqttClient.publish(topicState, '', { retain: true }); // Limpa a sala para futuros entrantes
+            mqttClient.publish(topicMap, '', { retain: true });
+        } else if (isInRoom()) {
+            sendAction({ type: 'LEAVE' });
+        }
+    }
+
     // Sair da Sala
     document.getElementById('btn-leave-room').addEventListener('click', () => {
-        if (mqttClient) {
-            if (isHost) {
-                mqttClient.publish(topicState, '', { retain: true }); // Limpa a sala para futuros entrantes
-            } else {
-                sendAction({ type: 'LEAVE' });
-            }
-            mqttClient.end();
-            mqttClient = null;
-        }
-        
-        // Reset Local State
-        currentUser = { nickname: '', isDM: false };
-        roomState = { code: '', players: [], logs: [], publicImage: '', publicImageType: 'img' };
-        
-        // Reset UI
-        document.getElementById('nickname').value = '';
-        document.getElementById('room-code-input').value = '';
-        btnBecomeDM.classList.remove('hidden');
-        btnDMScreen.classList.add('hidden');
-        
-        switchScreen('login');
+        if (isHost && roomState.players.length > 1 && !confirm('Você criou esta sala. Se sair, ela será encerrada para todos. Sair mesmo assim?')) return;
+        announceExit();
+        exitRoom();
+        nicknameInput.value = '';
+        roomCodeInput.value = '';
     });
 
-    // Desconecta se fechar a aba e limpa a sala
-    window.addEventListener('beforeunload', () => {
-        if(isHost && mqttClient) {
-            mqttClient.publish(topicState, '', { retain: true }); 
-        }
-        if(mqttClient) mqttClient.end();
+    // Quem criou a sala é avisado antes de fechar ou recarregar sem querer
+    window.addEventListener('beforeunload', (e) => {
+        if (isHost && isInRoom() && roomState.players.length > 1) e.preventDefault();
+    });
+    window.addEventListener('pagehide', () => {
+        // Só o anfitrião encerra a sala; um jogador que recarrega pode retomar o lugar
+        if (isHost) announceExit();
     });
 
     // --- Interações da Sala ---
@@ -1258,6 +1489,11 @@ document.addEventListener('DOMContentLoaded', () => {
     
     btnSetPublicImg.addEventListener('click', () => {
         const url = publicImgUrlInput.value.trim();
+        if (!url && !confirm('O link está vazio. Deseja remover o mapa atual?')) return;
+        if (url && !isSafeMediaUrl(url)) {
+            alert('Link inválido. Ele precisa começar com http:// ou https://');
+            return;
+        }
         sendAction({ type: 'UPDATE_IMAGE', url: url, imgType: publicImgTypeSelect.value });
         publicImgUrlInput.value = '';
     });
@@ -1382,7 +1618,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const canvas = cropper.getCroppedCanvas({ maxWidth: 1024, maxHeight: 1024 });
         if (!canvas) return;
         
-        const base64Img = canvas.toDataURL('image/jpeg', 0.8);
+        // Reduz a qualidade até caber na rede pública gratuita (mesmo limite dos PDFs)
+        let quality = 0.8;
+        let base64Img = canvas.toDataURL('image/jpeg', quality);
+        while (base64Img.length > 340000 && quality > 0.3) {
+            quality -= 0.1;
+            base64Img = canvas.toDataURL('image/jpeg', quality);
+        }
         sendAction({ type: 'UPDATE_IMAGE', url: base64Img, imgType: 'img' });
         closeCropper();
     });
@@ -1433,35 +1675,46 @@ document.addEventListener('DOMContentLoaded', () => {
         btnAddToken.addEventListener('click', () => {
             const file = tokenFileUpload.files[0];
             if(!file) return alert('Selecione uma imagem de Token primeiro!');
+            if(!loadedMapId || publicMap.type === 'pdf') return alert('Envie primeiro uma imagem de mapa. Os tokens ficam em cima dela.');
             
-            const reader = new FileReader();
-            reader.onload = (evt) => {
-                const isAlly = document.getElementById('token-is-ally').checked;
-                const isLocked = document.getElementById('token-is-locked').checked;
-                
-                const newToken = {
-                    id: 'tk_' + Math.random().toString(16).substr(2, 6),
-                    x: 200, y: 200, // Spawn no centro da tela
-                    src: evt.target.result,
-                    isAlly: isAlly,
-                    isLocked: isLocked,
-                    size: 80,
-                    label: 'Token'
-                };
-                
-                if (!roomState.tokens) roomState.tokens = [];
-                roomState.tokens.push(newToken);
-                sendAction({ type: 'UPDATE_TOKENS', tokens: roomState.tokens });
+            // Reduz a figura: uma foto inteira do celular travaria a mesa de todos
+            const img = new Image();
+            const fileUrl = URL.createObjectURL(file);
+            img.onerror = () => {
+                URL.revokeObjectURL(fileUrl);
+                alert('Não foi possível ler essa imagem. Tente em PNG ou JPG.');
+            };
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 128;
+                const scale = 128 / Math.max(img.width, img.height);
+                const w = img.width * scale, h = img.height * scale;
+                canvas.getContext('2d').drawImage(img, (128 - w) / 2, (128 - h) / 2, w, h);
+                URL.revokeObjectURL(fileUrl);
+
+                const center = vttEngine.getViewCenter(); // nasce no centro do que o Mestre está vendo
+                sendAction({
+                    type: 'ADD_TOKEN',
+                    token: {
+                        id: 'tk_' + randomId(),
+                        x: center.x, y: center.y,
+                        src: canvas.toDataURL('image/webp', 0.85), // vira PNG onde WebP não existe
+                        isAlly: document.getElementById('token-is-ally').checked,
+                        isLocked: document.getElementById('token-is-locked').checked,
+                        size: 80,
+                        label: 'Token'
+                    }
+                });
                 tokenFileUpload.value = '';
             };
-            reader.readAsDataURL(file);
+            img.src = fileUrl;
         });
     }
     
     if(btnClearTokens) {
         btnClearTokens.addEventListener('click', () => {
             if(confirm('Tem certeza que deseja apagar todos os tokens? Isso não pode ser desfeito.')) {
-                sendAction({ type: 'UPDATE_TOKENS', tokens: [] });
+                sendAction({ type: 'CLEAR_TOKENS' });
             }
         });
     }
