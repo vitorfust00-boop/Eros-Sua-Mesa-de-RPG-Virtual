@@ -15,7 +15,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <script src="https://unpkg.com/@panzoom/panzoom@4.6.2/dist/panzoom.min.js"></script>
     <script src="https://unpkg.com/mqtt@5.18.1/dist/mqtt.min.js"></script>
-    <script src="vtt-engine.js?v=3"></script>
+    <script src="vtt-engine.js?v=4"></script>
     <style>
 :root {
     --bg-color: #0b0c10;
@@ -498,7 +498,11 @@ ul#players-list li .dm-badge {
         margin-bottom: 10px;
     }
     .top-bar { flex-wrap: wrap; gap: 10px; }
-    .image-container { height: 60vh; flex: none; }
+    .image-container { height: 200px; flex: none; }
+    .panel.image-panel { padding: 12px; }
+    /* A área acompanha o formato do mapa, com os botões fora dele */
+    .image-container.has-map { height: min(calc((100vw - 66px) / var(--map-ratio, 1) + var(--bars)), 80vh); }
+    .image-container.has-pdf { height: 70vh; }
     .dice-panel { order: -3; }
     .image-panel { order: -2; }
     .results-panel { order: -1; }
@@ -506,6 +510,14 @@ ul#players-list li .dm-badge {
     .dm-notes-layout { flex-direction: column; height: auto; }
     .dm-textarea { flex: none; height: 200px; }
     .sheets-layout, .images-layout { grid-template-columns: 1fr; }
+}
+
+/* Celular (em pé ou deitado): botões em faixas acima e abaixo do mapa */
+@media screen and (max-width: 768px), screen and (max-height: 500px) {
+    .image-container { --bars: 48px; }
+    .image-container.has-tools { --bars: 100px; }
+    .image-container #vtt-canvas { top: 48px !important; height: calc(100% - var(--bars)) !important; }
+    #vtt-toolbar { top: auto !important; bottom: 4px; left: 50% !important; transform: translateX(-50%); flex-direction: row !important; }
 }
 
 /* Barra de ferramentas e mapa expandido */
@@ -1000,6 +1012,7 @@ document.addEventListener('DOMContentLoaded', () => {
             vttEngine.onTokenMoved = (id, x, y) => sendAction({ type: 'MOVE_TOKEN', id, x, y });
             vttEngine.onWallsChange = (walls) => sendAction({ type: 'UPDATE_WALLS', walls });
             vttEngine.onMessage = (text) => showToast(text);
+            vttEngine.onMapReady = (w, h) => mapWrapper.style.setProperty('--map-ratio', w / h);
 
             // Setup Toolbar
             const tools = ['pan', 'wall', 'erase', 'magic'];
@@ -1027,6 +1040,9 @@ document.addEventListener('DOMContentLoaded', () => {
         btnOpenPublic.classList.toggle('hidden', !map);
         btnFullscreenPublic.classList.toggle('hidden', !map);
         document.getElementById('vtt-toolbar').classList.toggle('hidden', !currentUser.isDM || !isImage);
+        mapWrapper.classList.toggle('has-map', isImage);
+        mapWrapper.classList.toggle('has-pdf', isPdf);
+        mapWrapper.classList.toggle('has-tools', isImage && currentUser.isDM);
 
         const newId = map ? map.id : null;
         if (loadedMapId !== newId) {
@@ -1067,6 +1083,18 @@ document.addEventListener('DOMContentLoaded', () => {
         }).catch(fail);
     }
 
+    // Envia o mapa, fecha o Escudo e leva o Mestre até ele
+    function sendMap(url, imgType) {
+        if (!isHost && !(mqttClient && mqttClient.connected)) {
+            showToast('Sem conexão. Espere reconectar e envie o mapa de novo.');
+            return;
+        }
+        sendAction({ type: 'UPDATE_IMAGE', url, imgType });
+        dmModal.classList.add('hidden');
+        showToast(url ? 'Mapa enviado para a mesa!' : 'Mapa removido.');
+        mapWrapper.closest('.panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
     // --- Abrir em outra aba / Expandir ---
     const mapWrapper = document.getElementById('public-image-display-wrapper');
 
@@ -1074,6 +1102,7 @@ document.addEventListener('DOMContentLoaded', () => {
         mapWrapper.classList.toggle('expanded', on);
         // O desfoque do painel prenderia o mapa dentro dele
         mapWrapper.closest('.panel').style.backdropFilter = on ? 'none' : '';
+        if (vttEngine) vttEngine.needsFit = true; // reencaixa no novo tamanho
         btnFullscreenPublic.textContent = on ? '✕ Fechar' : '⛶ Expandir';
     }
     btnFullscreenPublic.addEventListener('click', () => setExpanded(!mapWrapper.classList.contains('expanded')));
@@ -1496,7 +1525,7 @@ document.addEventListener('DOMContentLoaded', () => {
             alert('Link inválido. Ele precisa começar com http:// ou https://');
             return;
         }
-        sendAction({ type: 'UPDATE_IMAGE', url: url, imgType: publicImgTypeSelect.value });
+        sendMap(url, publicImgTypeSelect.value);
         publicImgUrlInput.value = '';
     });
 
@@ -1627,7 +1656,7 @@ document.addEventListener('DOMContentLoaded', () => {
             quality -= 0.1;
             base64Img = canvas.toDataURL('image/jpeg', quality);
         }
-        sendAction({ type: 'UPDATE_IMAGE', url: base64Img, imgType: 'img' });
+        sendMap(base64Img, 'img');
         closeCropper();
     });
 
@@ -1646,7 +1675,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 const reader = new FileReader();
                 reader.onload = (evt) => {
-                    sendAction({ type: 'UPDATE_IMAGE', url: evt.target.result, imgType: 'pdf' });
+                    sendMap(evt.target.result, 'pdf');
                     publicFileUpload.value = '';
                 };
                 reader.readAsDataURL(file);

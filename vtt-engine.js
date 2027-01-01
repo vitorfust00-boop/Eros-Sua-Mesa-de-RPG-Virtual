@@ -32,6 +32,7 @@ class VTTEngine {
         this.onTokenMoved = null;  // (id, x, y)
         this.onWallsChange = null; // (walls)
         this.onMessage = null;     // (texto)
+        this.onMapReady = null;    // (largura, altura)
 
         this.setupEvents();
         this.loop();
@@ -57,6 +58,7 @@ class VTTEngine {
                 this.mapImage = img;
                 this.hasMap = true;
                 this.needsFit = true;
+                if (this.onMapReady) this.onMapReady(img.width, img.height);
             };
             img.onerror = () => {
                 if (request !== this.mapRequest) return;
@@ -485,7 +487,10 @@ class VTTEngine {
 
         if (this.needsFit && this.hasMap) {
             this.needsFit = false;
-            this.zoom = Math.max(width / this.mapImage.width, height / this.mapImage.height);
+            const fitX = width / this.mapImage.width, fitY = height / this.mapImage.height;
+            // No celular mostra o mapa inteiro; no computador preenche a área
+            const phone = window.matchMedia('(max-width: 768px), (max-height: 500px)').matches;
+            this.zoom = phone ? Math.min(fitX, fitY) : Math.max(fitX, fitY);
             this.pan.x = (width - this.mapImage.width * this.zoom) / 2;
             this.pan.y = (height - this.mapImage.height * this.zoom) / 2;
         }
